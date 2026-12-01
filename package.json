@@ -1,0 +1,15 @@
+{
+  "name": "gocomet-british-auction-rfq",
+  "version": "1.0.0",
+  "description": "British Auction in RFQ System - Reverse Logistics Procurement",
+  "scripts": {
+    "test": "npm --prefix backend test",
+    "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "start": "npm --prefix backend start",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev"
+  },
+  "keywords": ["rfq", "british-auction", "reverse-auction", "logistics", "procurement"],
+  "author": "Antigravity Engineering",
+  "license": "MIT"
+}
