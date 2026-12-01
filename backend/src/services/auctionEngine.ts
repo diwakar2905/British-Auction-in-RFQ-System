@@ -4,11 +4,12 @@ import {
   Quote,
   RankedQuote,
   RFQ,
+  SupplierLeaderboardEntry,
 } from '../types.js';
 
 export class AuctionEngine {
   /**
-   * Sort quotes by total price ascending (lowest quote wins L1 in reverse auction).
+   * Sort individual quotes by total price ascending.
    * Tie-breaker: earlier submission timestamp wins higher rank.
    */
   public static rankQuotes(quotes: Quote[]): RankedQuote[] {
@@ -26,29 +27,44 @@ export class AuctionEngine {
   }
 
   /**
-   * Determine supplier-level leaderboard (best bid per supplier).
+   * Determine supplier-level leaderboard (one entry per unique supplier using their lowest quote).
    */
-  public static getSupplierLeaderboard(quotes: Quote[]): { carrierName: string; lowestQuote: Quote; rank: string }[] {
-    const supplierBestMap = new Map<string, Quote>();
+  public static getSupplierLeaderboard(quotes: Quote[]): SupplierLeaderboardEntry[] {
+    const supplierBestMap = new Map<string, { lowestQuote: Quote; count: number }>();
 
     for (const q of quotes) {
-      const existing = supplierBestMap.get(q.carrierName);
-      if (!existing || q.totalAmount < existing.totalAmount) {
-        supplierBestMap.set(q.carrierName, q);
+      const key = q.carrierName.trim().toLowerCase();
+      const existing = supplierBestMap.get(key);
+      if (!existing) {
+        supplierBestMap.set(key, { lowestQuote: q, count: 1 });
+      } else {
+        const isStrictlyLower = q.totalAmount < existing.lowestQuote.totalAmount;
+        const isEqualAndEarlier =
+          q.totalAmount === existing.lowestQuote.totalAmount &&
+          new Date(q.submittedAt).getTime() < new Date(existing.lowestQuote.submittedAt).getTime();
+
+        supplierBestMap.set(key, {
+          lowestQuote: isStrictlyLower || isEqualAndEarlier ? q : existing.lowestQuote,
+          count: existing.count + 1,
+        });
       }
     }
 
     const uniqueSuppliers = Array.from(supplierBestMap.values()).sort((a, b) => {
-      if (a.totalAmount !== b.totalAmount) {
-        return a.totalAmount - b.totalAmount;
+      if (a.lowestQuote.totalAmount !== b.lowestQuote.totalAmount) {
+        return a.lowestQuote.totalAmount - b.lowestQuote.totalAmount;
       }
-      return new Date(a.submittedAt).getTime() - new Date(b.submittedAt).getTime();
+      return (
+        new Date(a.lowestQuote.submittedAt).getTime() -
+        new Date(b.lowestQuote.submittedAt).getTime()
+      );
     });
 
-    return uniqueSuppliers.map((q, idx) => ({
-      carrierName: q.carrierName,
-      lowestQuote: q,
+    return uniqueSuppliers.map((entry, idx) => ({
       rank: `L${idx + 1}`,
+      carrierName: entry.lowestQuote.carrierName,
+      lowestQuote: entry.lowestQuote,
+      totalBidsBySupplier: entry.count,
     }));
   }
 
@@ -86,10 +102,10 @@ export class AuctionEngine {
     const submissionMs = submissionTime.getTime();
 
     // Already reached or exceeded forced close or current close
-    if (submissionMs > currentCloseMs) {
-      return { ...defaultNoExtension, reason: 'Bid submitted after current close time' };
+    if (submissionMs >= currentCloseMs) {
+      return { ...defaultNoExtension, reason: 'Bid submitted at or after current close time' };
     }
-    if (currentCloseMs >= forcedCloseMs) {
+    if (submissionMs >= forcedCloseMs || currentCloseMs >= forcedCloseMs) {
       return {
         ...defaultNoExtension,
         reason: 'Auction has already reached the absolute Forced Bid Close Time ceiling. No extensions permitted.',
@@ -100,7 +116,7 @@ export class AuctionEngine {
     const triggerWindowMs = config.triggerWindowMinutes * 60 * 1000;
     const windowStartMs = currentCloseMs - triggerWindowMs;
 
-    const isInsideWindow = submissionMs >= windowStartMs && submissionMs <= currentCloseMs;
+    const isInsideWindow = submissionMs >= windowStartMs && submissionMs < currentCloseMs;
 
     if (!isInsideWindow) {
       const minutesRemaining = Math.max(0, Math.round((currentCloseMs - submissionMs) / 60000));
@@ -110,15 +126,15 @@ export class AuctionEngine {
       };
     }
 
-    // Evaluate trigger condition
+    // Evaluate trigger condition based on supplier-level leaderboard
     let triggerFired = false;
     let triggerExplanation = '';
 
-    const prevRanked = this.rankQuotes(existingQuotes);
-    const newRanked = this.rankQuotes([...existingQuotes, newQuote]);
+    const prevLeaderboard = this.getSupplierLeaderboard(existingQuotes);
+    const newLeaderboard = this.getSupplierLeaderboard([...existingQuotes, newQuote]);
 
-    const prevL1 = prevRanked.length > 0 ? prevRanked[0] : null;
-    const newL1 = newRanked[0];
+    const prevL1 = prevLeaderboard.length > 0 ? prevLeaderboard[0] : null;
+    const newL1 = newLeaderboard[0];
 
     switch (config.triggerType) {
       case 'BID_RECEIVED': {
@@ -130,61 +146,70 @@ export class AuctionEngine {
 
       case 'ANY_RANK_CHANGE': {
         // Mode B: Any change in supplier ranking during last X minutes
-        if (existingQuotes.length === 0) {
-          // First bid sets the initial ranking
+        if (prevLeaderboard.length === 0) {
           triggerFired = true;
-          triggerExplanation = `'${newQuote.carrierName}' established the initial leaderboard at L1 ($${newQuote.totalAmount.toLocaleString()}) inside the ${config.triggerWindowMinutes}-minute window`;
+          triggerExplanation = `'${newQuote.carrierName}' established the initial supplier leaderboard at L1 ($${newQuote.totalAmount.toLocaleString()}) inside the ${config.triggerWindowMinutes}-minute window`;
         } else {
-          // Compare previous supplier ranking vs new supplier ranking
-          const prevLeaderboard = this.getSupplierLeaderboard(existingQuotes);
-          const newLeaderboard = this.getSupplierLeaderboard([...existingQuotes, newQuote]);
+          const prevRankMap = new Map(
+            prevLeaderboard.map((e) => [e.carrierName.trim().toLowerCase(), e.rank])
+          );
+          const newRankMap = new Map(
+            newLeaderboard.map((e) => [e.carrierName.trim().toLowerCase(), e.rank])
+          );
 
-          const prevRankMap = new Map(prevLeaderboard.map((e) => [e.carrierName, e.rank]));
-          const newRankMap = new Map(newLeaderboard.map((e) => [e.carrierName, e.rank]));
+          const newSupplierKey = newQuote.carrierName.trim().toLowerCase();
+          const newSupplierRank = newRankMap.get(newSupplierKey);
 
-          // Check if any previously existing supplier's rank changed (e.g. displaced or jumped ahead)
           let rankChangedSupplier = '';
-          for (const [carrier, oldRank] of prevRankMap.entries()) {
-            const newRank = newRankMap.get(carrier);
-            if (newRank && newRank !== oldRank) {
-              rankChangedSupplier = `${carrier} shifted from ${oldRank} to ${newRank}`;
+          for (const [carrierKey, oldRank] of prevRankMap.entries()) {
+            const updatedRank = newRankMap.get(carrierKey);
+            if (updatedRank && updatedRank !== oldRank) {
+              const displayName =
+                newLeaderboard.find((e) => e.carrierName.trim().toLowerCase() === carrierKey)
+                  ?.carrierName || carrierKey;
+              rankChangedSupplier = `${displayName} shifted from ${oldRank} to ${updatedRank}`;
               break;
             }
           }
 
-          const newQuoteSupplierRank = newRankMap.get(newQuote.carrierName);
-
-          // If an existing supplier changed rank OR if a new supplier enters above the bottom rank
           if (rankChangedSupplier) {
             triggerFired = true;
             triggerExplanation = `Supplier ranking changed in trigger window: ${rankChangedSupplier} after '${newQuote.carrierName}' bid $${newQuote.totalAmount.toLocaleString()} (Mode: Any Rank Change)`;
-          } else if (!prevRankMap.has(newQuote.carrierName) && newQuoteSupplierRank && newQuoteSupplierRank !== `L${newLeaderboard.length}`) {
+          } else if (
+            !prevRankMap.has(newSupplierKey) &&
+            newSupplierRank &&
+            newSupplierRank !== `L${newLeaderboard.length}`
+          ) {
             triggerFired = true;
-            triggerExplanation = `New supplier '${newQuote.carrierName}' claimed ${newQuoteSupplierRank} ($${newQuote.totalAmount.toLocaleString()}), altering existing positions (Mode: Any Rank Change)`;
+            triggerExplanation = `New supplier '${newQuote.carrierName}' claimed ${newSupplierRank} ($${newQuote.totalAmount.toLocaleString()}), altering existing supplier standings (Mode: Any Rank Change)`;
           } else {
-            triggerExplanation = `Bid from '${newQuote.carrierName}' ($${newQuote.totalAmount.toLocaleString()}) placed at rank ${newQuoteSupplierRank || 'bottom'} without altering existing supplier ranks`;
+            triggerExplanation = `Bid from '${newQuote.carrierName}' ($${newQuote.totalAmount.toLocaleString()}) left supplier rank at ${newSupplierRank || 'unchanged'} without altering existing supplier rankings`;
           }
         }
         break;
       }
 
       case 'L1_RANK_CHANGE': {
-        // Mode C: Auction extends ONLY when the lowest-priced supplier (L1) changes
+        // Mode C: Auction extends ONLY when the lowest-priced supplier (L1) identity changes
         if (!prevL1) {
-          // First quote establishes L1
           triggerFired = true;
           triggerExplanation = `'${newQuote.carrierName}' established initial lowest bidder (L1) at $${newQuote.totalAmount.toLocaleString()} during trigger window`;
-        } else if (newL1.id === newQuote.id) {
-          // The new bid beat the previous lowest bid
-          const priceDiff = prevL1.totalAmount - newQuote.totalAmount;
-          triggerFired = true;
-          if (prevL1.carrierName === newQuote.carrierName) {
-            triggerExplanation = `Lowest bidder '${newQuote.carrierName}' improved their L1 price by $${priceDiff.toLocaleString()} (New L1: $${newQuote.totalAmount.toLocaleString()}) during trigger window`;
-          } else {
-            triggerExplanation = `'${newQuote.carrierName}' underbid previous L1 '${prevL1.carrierName}' by $${priceDiff.toLocaleString()} to claim L1 ($${newQuote.totalAmount.toLocaleString()}) during trigger window`;
-          }
         } else {
-          triggerExplanation = `Bid from '${newQuote.carrierName}' ($${newQuote.totalAmount.toLocaleString()}) did not beat current lowest bid L1 of $${prevL1.totalAmount.toLocaleString()} by '${prevL1.carrierName}'`;
+          const prevL1Key = prevL1.carrierName.trim().toLowerCase();
+          const newL1Key = newL1.carrierName.trim().toLowerCase();
+
+          if (prevL1Key !== newL1Key) {
+            const priceDiff = prevL1.lowestQuote.totalAmount - newL1.lowestQuote.totalAmount;
+            triggerFired = true;
+            triggerExplanation = `'${newL1.carrierName}' underbid previous L1 '${prevL1.carrierName}' by $${priceDiff.toLocaleString()} to become the new L1 supplier ($${newL1.lowestQuote.totalAmount.toLocaleString()}) during trigger window`;
+          } else if (
+            newQuote.carrierName.trim().toLowerCase() === prevL1Key &&
+            newQuote.totalAmount < prevL1.lowestQuote.totalAmount
+          ) {
+            triggerExplanation = `Existing L1 supplier '${prevL1.carrierName}' reduced their own price to $${newQuote.totalAmount.toLocaleString()}; lowest-priced supplier identity did not change`;
+          } else {
+            triggerExplanation = `Bid from '${newQuote.carrierName}' ($${newQuote.totalAmount.toLocaleString()}) did not unseat current L1 supplier '${prevL1.carrierName}' ($${prevL1.lowestQuote.totalAmount.toLocaleString()})`;
+          }
         }
         break;
       }

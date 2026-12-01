@@ -1,4 +1,11 @@
-import { CreateRFQPayload, RankedQuote, ActivityLog, RFQ, SubmitQuotePayload } from './types';
+import {
+  ActivityLog,
+  CreateRFQPayload,
+  RankedQuote,
+  RFQ,
+  SubmitQuotePayload,
+  SupplierLeaderboardEntry,
+} from './types';
 
 const API_BASE = '/api';
 
@@ -9,7 +16,14 @@ export async function fetchRFQs(): Promise<RFQ[]> {
   return json.data;
 }
 
-export async function fetchRFQDetails(id: string): Promise<{ rfq: RFQ; quotes: RankedQuote[]; logs: ActivityLog[] }> {
+export async function fetchRFQDetails(
+  id: string
+): Promise<{
+  rfq: RFQ;
+  leaderboard: SupplierLeaderboardEntry[];
+  quotes: RankedQuote[];
+  logs: ActivityLog[];
+}> {
   const res = await fetch(`${API_BASE}/rfqs/${id}`);
   const json = await res.json();
   if (!json.success) throw new Error(json.error || 'Failed to fetch RFQ details');

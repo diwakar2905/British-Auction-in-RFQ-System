@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Clock, Calendar, ShieldCheck, RefreshCw, Zap, Sliders, AlertTriangle } from 'lucide-react';
-import { ActivityLog, RankedQuote, RFQ } from '../types';
+import { ArrowLeft, RefreshCw, Zap, AlertTriangle } from 'lucide-react';
+import { ActivityLog, RankedQuote, RFQ, SupplierLeaderboardEntry } from '../types';
 import { fetchRFQDetails, simulateTimer } from '../api';
 import { getSocket } from '../socket';
 import { StatusBadge } from '../components/StatusBadge';
 import { CountdownTimer } from '../components/CountdownTimer';
 import { BritishConfigCard } from '../components/BritishConfigCard';
 import { Leaderboard } from '../components/Leaderboard';
+import { BidHistoryTable } from '../components/BidHistoryTable';
 import { QuoteForm } from '../components/QuoteForm';
 import { ActivityLogView } from '../components/ActivityLogView';
 
@@ -16,7 +17,12 @@ interface Props {
 }
 
 export const RFQDetailPage: React.FC<Props> = ({ rfqId, onBack }) => {
-  const [data, setData] = useState<{ rfq: RFQ; quotes: RankedQuote[]; logs: ActivityLog[] } | null>(null);
+  const [data, setData] = useState<{
+    rfq: RFQ;
+    leaderboard: SupplierLeaderboardEntry[];
+    quotes: RankedQuote[];
+    logs: ActivityLog[];
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [simulating, setSimulating] = useState(false);
@@ -46,6 +52,7 @@ export const RFQDetailPage: React.FC<Props> = ({ rfqId, onBack }) => {
         if (!prev) return prev;
         return {
           rfq: payload.rfq,
+          leaderboard: payload.leaderboard ?? prev.leaderboard,
           quotes: payload.quotes,
           logs: payload.logs,
         };
@@ -57,6 +64,7 @@ export const RFQDetailPage: React.FC<Props> = ({ rfqId, onBack }) => {
         if (!prev) return prev;
         return {
           rfq: payload.rfq,
+          leaderboard: payload.leaderboard ?? prev.leaderboard,
           quotes: payload.quotes,
           logs: payload.logs,
         };
@@ -110,7 +118,8 @@ export const RFQDetailPage: React.FC<Props> = ({ rfqId, onBack }) => {
     );
   }
 
-  const { rfq, quotes, logs } = data;
+  const { rfq, leaderboard, quotes, logs } = data;
+  const isClosed = rfq.status === 'CLOSED' || rfq.status === 'FORCE_CLOSED';
 
   return (
     <div className="space-y-6">
@@ -131,16 +140,16 @@ export const RFQDetailPage: React.FC<Props> = ({ rfqId, onBack }) => {
           </span>
           <button
             onClick={() => handleSimulate(2)}
-            disabled={simulating}
-            className="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 rounded font-mono text-[11px] transition-colors"
-            title="Sets close time to 2 minutes from now to test Trigger Window extensions in real-time"
+            disabled={simulating || isClosed}
+            className="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 rounded font-mono text-[11px] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Sets close time to 2 minutes from now (capped at Forced Close) to test Trigger Window extensions in real-time"
           >
             Fast-forward (2m left)
           </button>
           <button
             onClick={() => handleSimulate(8)}
-            disabled={simulating}
-            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded font-mono text-[11px] transition-colors"
+            disabled={simulating || isClosed}
+            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded font-mono text-[11px] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Reset (8m left)
           </button>
@@ -205,8 +214,11 @@ export const RFQDetailPage: React.FC<Props> = ({ rfqId, onBack }) => {
         <QuoteForm rfq={rfq} onQuoteSubmitted={loadDetails} />
       </div>
 
-      {/* Leaderboard Table */}
-      <Leaderboard quotes={quotes} />
+      {/* Supplier Leaderboard Table (Unique Suppliers L1, L2, L3...) */}
+      <Leaderboard leaderboard={leaderboard} />
+
+      {/* Historical Bid Submissions Table */}
+      <BidHistoryTable quotes={quotes} />
 
       {/* Real-time Activity Log */}
       <ActivityLogView logs={logs} />

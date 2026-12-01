@@ -1,19 +1,19 @@
 import React from 'react';
-import { Trophy, Award, TrendingDown, Clock, ShieldCheck, ChevronRight } from 'lucide-react';
-import { RankedQuote } from '../types';
+import { Trophy, TrendingDown, Clock } from 'lucide-react';
+import { SupplierLeaderboardEntry } from '../types';
 
 interface Props {
-  quotes: RankedQuote[];
+  leaderboard: SupplierLeaderboardEntry[];
 }
 
-export const Leaderboard: React.FC<Props> = ({ quotes }) => {
-  if (quotes.length === 0) {
+export const Leaderboard: React.FC<Props> = ({ leaderboard }) => {
+  if (leaderboard.length === 0) {
     return (
       <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center">
         <TrendingDown className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-        <h4 className="text-base font-semibold text-slate-300">No Quotes Submitted Yet</h4>
+        <h4 className="text-base font-semibold text-slate-300">No Suppliers Participating Yet</h4>
         <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-          Be the first carrier to submit a competitive freight quote and claim the L1 position on the leaderboard!
+          Be the first carrier to submit a competitive freight quote and claim the L1 position on the supplier leaderboard!
         </p>
       </div>
     );
@@ -25,11 +25,11 @@ export const Leaderboard: React.FC<Props> = ({ quotes }) => {
         <div className="flex items-center gap-2">
           <Trophy className="w-4 h-4 text-amber-400" />
           <h3 className="text-sm font-semibold text-white tracking-wide">
-            Live Supplier Leaderboard (Reverse Auction)
+            Live Supplier Leaderboard (Lowest Bid per Supplier)
           </h3>
         </div>
         <span className="text-xs text-slate-400">
-          Total Quotes: <strong className="text-white">{quotes.length}</strong>
+          Competing Suppliers: <strong className="text-white">{leaderboard.length}</strong>
         </span>
       </div>
 
@@ -39,23 +39,25 @@ export const Leaderboard: React.FC<Props> = ({ quotes }) => {
             <tr className="bg-slate-950/60 text-[11px] font-bold uppercase tracking-wider text-slate-400 border-b border-slate-800">
               <th className="py-3 px-4">Rank</th>
               <th className="py-3 px-4">Carrier / Supplier</th>
+              <th className="py-3 px-4 text-center">Bids Placed</th>
               <th className="py-3 px-4 text-right">Freight Charges</th>
               <th className="py-3 px-4 text-right">Origin + Dest</th>
-              <th className="py-3 px-4 text-right">Total Quote</th>
+              <th className="py-3 px-4 text-right">Best Quote</th>
               <th className="py-3 px-4 text-center">Transit Time</th>
               <th className="py-3 px-4">Validity</th>
-              <th className="py-3 px-4">Submitted At</th>
+              <th className="py-3 px-4">Best Bid At</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800/60 text-xs">
-            {quotes.map((q, idx) => {
+            {leaderboard.map((entry, idx) => {
+              const q = entry.lowestQuote;
               const isL1 = idx === 0;
               const isL2 = idx === 1;
               const isL3 = idx === 2;
 
               return (
                 <tr
-                  key={q.id}
+                  key={entry.carrierName}
                   className={`transition-colors ${
                     isL1
                       ? 'bg-amber-500/10 hover:bg-amber-500/15 font-medium'
@@ -74,14 +76,14 @@ export const Leaderboard: React.FC<Props> = ({ quotes }) => {
                           : 'bg-slate-800 text-slate-400'
                       }`}
                     >
-                      {q.currentRank}
+                      {entry.rank}
                     </span>
                   </td>
 
                   <td className="py-3.5 px-4 whitespace-nowrap">
                     <div className="flex items-center gap-2">
                       <span className={`font-semibold ${isL1 ? 'text-amber-300' : 'text-slate-200'}`}>
-                        {q.carrierName}
+                        {entry.carrierName}
                       </span>
                       {isL1 && (
                         <span className="text-[10px] bg-amber-400/20 text-amber-300 border border-amber-400/40 px-1.5 py-0.2 rounded font-bold uppercase tracking-wider">
@@ -89,6 +91,12 @@ export const Leaderboard: React.FC<Props> = ({ quotes }) => {
                         </span>
                       )}
                     </div>
+                  </td>
+
+                  <td className="py-3.5 px-4 text-center font-mono text-slate-400">
+                    <span className="inline-flex items-center justify-center px-2 py-0.5 rounded bg-slate-800/80 text-slate-300 text-[11px]">
+                      {entry.totalBidsBySupplier}
+                    </span>
                   </td>
 
                   <td className="py-3.5 px-4 text-right font-mono text-slate-300">
@@ -124,7 +132,11 @@ export const Leaderboard: React.FC<Props> = ({ quotes }) => {
                   </td>
 
                   <td className="py-3.5 px-4 whitespace-nowrap text-slate-400 font-mono text-[11px]">
-                    {new Date(q.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                    {new Date(q.submittedAt).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })}
                   </td>
                 </tr>
               );

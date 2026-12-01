@@ -92,6 +92,13 @@ export interface RankedQuote extends Quote {
   currentRank: string; // L1, L2, L3, ...
 }
 
+export interface SupplierLeaderboardEntry {
+  rank: string; // L1, L2, L3, ...
+  carrierName: string;
+  lowestQuote: Quote;
+  totalBidsBySupplier: number;
+}
+
 export interface ExtensionEvaluationResult {
   shouldExtend: boolean;
   reason: string;

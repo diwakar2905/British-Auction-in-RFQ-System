@@ -53,6 +53,13 @@ export interface RankedQuote {
   submittedAt: string;
 }
 
+export interface SupplierLeaderboardEntry {
+  rank: string;
+  carrierName: string;
+  lowestQuote: RankedQuote;
+  totalBidsBySupplier: number;
+}
+
 export interface ActivityLog {
   id: string;
   rfqId: string;

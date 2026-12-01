@@ -2,17 +2,42 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 
-const dataDir = path.resolve(__dirname, '../data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+function resolveDbPath(): string {
+  if (process.env.DB_PATH) {
+    const dir = path.dirname(process.env.DB_PATH);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    return process.env.DB_PATH;
+  }
+
+  const dataDir = path.resolve(__dirname, '../data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  return path.join(dataDir, 'auction.db');
 }
 
-const dbPath = path.join(dataDir, 'auction.db');
-export const db = new Database(dbPath);
+export let db = new Database(resolveDbPath());
 
 // Enable WAL mode for high performance and concurrent reads
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
+
+/**
+ * Re-opens the database connection (useful for testing persistence across restarts).
+ */
+export function reconnectDatabase(customPath?: string): void {
+  if (db.open) {
+    db.close();
+  }
+  if (customPath) {
+    process.env.DB_PATH = customPath;
+  }
+  db = new Database(resolveDbPath());
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+}
 
 export function initDatabase(): void {
   db.exec(`

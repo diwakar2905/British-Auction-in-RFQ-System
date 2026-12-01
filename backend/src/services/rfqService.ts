@@ -8,52 +8,50 @@ import {
   RankedQuote,
   RFQ,
   SubmitQuoteInput,
+  SupplierLeaderboardEntry,
 } from '../types.js';
 import { AuctionEngine } from './auctionEngine.js';
+import {
+  CreateRFQSchema,
+  formatZodError,
+  SimulateTimerSchema,
+  SubmitQuoteSchema,
+} from '../validation.js';
 
 export class RFQService {
   /**
    * Create an RFQ with British Auction configuration.
    */
   public static createRFQ(input: CreateRFQInput): RFQ {
+    const parsed = CreateRFQSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new Error(formatZodError(parsed.error));
+    }
+
+    const validInput = parsed.data;
     const id = uuidv4();
-    const referenceId = input.referenceId || `RFQ-${Date.now().toString(36).toUpperCase()}`;
+    const referenceId =
+      validInput.referenceId || `RFQ-${Date.now().toString(36).toUpperCase()}`;
     const now = new Date().toISOString();
 
-    const startTime = new Date(input.bidStartTime);
-    const closeTime = new Date(input.bidCloseTime);
-    const forcedCloseTime = new Date(input.forcedBidCloseTime);
+    const startTime = new Date(validInput.bidStartTime);
+    const closeTime = new Date(validInput.bidCloseTime);
+    const forcedCloseTime = new Date(validInput.forcedBidCloseTime);
 
-    // Validation Rules
-    if (isNaN(startTime.getTime()) || isNaN(closeTime.getTime()) || isNaN(forcedCloseTime.getTime())) {
-      throw new Error('Invalid date/time provided for RFQ timeline');
-    }
+    const isBritishAuction = validInput.isBritishAuction !== false;
 
-    if (closeTime.getTime() <= startTime.getTime()) {
-      throw new Error('Bid Close Date & Time must be strictly later than Bid Start Date & Time');
-    }
-
-    if (forcedCloseTime.getTime() <= closeTime.getTime()) {
-      throw new Error('Forced Bid Close Date & Time must always be strictly greater than Bid Close Time');
-    }
-
-    const isBritishAuction = input.isBritishAuction !== false;
-
-    let triggerWindow = 10;
-    let extensionDuration = 5;
-    let triggerType = 'BID_RECEIVED';
-
-    if (isBritishAuction && input.config) {
-      if (input.config.triggerWindowMinutes <= 0) {
-        throw new Error('Trigger Window (X) must be greater than 0 minutes');
-      }
-      if (input.config.extensionDurationMinutes <= 0) {
-        throw new Error('Extension Duration (Y) must be greater than 0 minutes');
-      }
-      triggerWindow = input.config.triggerWindowMinutes;
-      extensionDuration = input.config.extensionDurationMinutes;
-      triggerType = input.config.triggerType || 'BID_RECEIVED';
-    }
+    const triggerWindow =
+      isBritishAuction && validInput.config
+        ? validInput.config.triggerWindowMinutes
+        : 10;
+    const extensionDuration =
+      isBritishAuction && validInput.config
+        ? validInput.config.extensionDurationMinutes
+        : 5;
+    const triggerType =
+      isBritishAuction && validInput.config
+        ? validInput.config.triggerType
+        : 'BID_RECEIVED';
 
     const initialStatus = startTime.getTime() > Date.now() ? 'UPCOMING' : 'ACTIVE';
 
@@ -67,8 +65,8 @@ export class RFQService {
       `).run(
         id,
         referenceId,
-        input.name,
-        new Date(input.pickupServiceDate).toISOString(),
+        validInput.name,
+        new Date(validInput.pickupServiceDate).toISOString(),
         startTime.toISOString(),
         closeTime.toISOString(),
         closeTime.toISOString(),
@@ -97,7 +95,11 @@ export class RFQService {
       `).run(
         logId,
         id,
-        `RFQ '${input.name}' created with ${isBritishAuction ? `British Auction enabled (Window: ${triggerWindow}m, Ext: +${extensionDuration}m, Mode: ${triggerType})` : 'standard bidding'}`,
+        `RFQ '${validInput.name}' created with ${
+          isBritishAuction
+            ? `British Auction enabled (Window: ${triggerWindow}m, Ext: +${extensionDuration}m, Mode: ${triggerType})`
+            : 'standard bidding'
+        }`,
         now
       );
     });
@@ -131,9 +133,14 @@ export class RFQService {
   }
 
   /**
-   * Get an RFQ by ID along with its ranked quotes, config, and activity log.
+   * Get an RFQ by ID along with supplier-level leaderboard, full quote history, and activity log.
    */
-  public static getRFQById(id: string): { rfq: RFQ; quotes: RankedQuote[]; logs: ActivityLog[] } {
+  public static getRFQById(id: string): {
+    rfq: RFQ;
+    leaderboard: SupplierLeaderboardEntry[];
+    quotes: RankedQuote[];
+    logs: ActivityLog[];
+  } {
     this.checkAndExpireAuctions(id);
 
     const rfqRow = db.prepare(`
@@ -158,7 +165,7 @@ export class RFQService {
     const rfq = this.mapRowToRFQ(rfqRow);
 
     const quoteRows = db.prepare(`
-      SELECT * FROM quotes WHERE rfq_id = ? ORDER BY total_amount ASC, submitted_at ASC
+      SELECT * FROM quotes WHERE rfq_id = ? ORDER BY submitted_at DESC, total_amount ASC
     `).all(id) as any[];
 
     const quotes: Quote[] = quoteRows.map((q) => ({
@@ -175,7 +182,16 @@ export class RFQService {
       submittedAt: q.submitted_at,
     }));
 
-    const rankedQuotes = AuctionEngine.rankQuotes(quotes);
+    const leaderboard = AuctionEngine.getSupplierLeaderboard(quotes);
+    const supplierRankMap = new Map(
+      leaderboard.map((entry) => [entry.carrierName.trim().toLowerCase(), entry.rank])
+    );
+
+    // Attach current supplier rank to historical quotes while preserving chronological order
+    const quotesWithCurrentRank: RankedQuote[] = quotes.map((q) => ({
+      ...q,
+      currentRank: supplierRankMap.get(q.carrierName.trim().toLowerCase()) || q.rankAtSubmission,
+    }));
 
     const logRows = db.prepare(`
       SELECT * FROM activity_logs WHERE rfq_id = ? ORDER BY created_at DESC
@@ -193,7 +209,7 @@ export class RFQService {
       createdAt: l.created_at,
     }));
 
-    return { rfq, quotes: rankedQuotes, logs };
+    return { rfq, leaderboard, quotes: quotesWithCurrentRank, logs };
   }
 
   /**
@@ -201,20 +217,27 @@ export class RFQService {
    */
   public static submitQuote(
     rfqId: string,
-    input: SubmitQuoteInput
-  ): { quote: RankedQuote; extensionResult: ExtensionEvaluationResult; rfq: RFQ } {
-    const totalAmount = Number((input.freightCharges + input.originCharges + input.destinationCharges).toFixed(2));
-    if (totalAmount <= 0) {
-      throw new Error('Total quote amount must be greater than zero');
-    }
-    if (!input.carrierName || input.carrierName.trim().length === 0) {
-      throw new Error('Carrier Name is required');
-    }
-    if (input.transitTimeDays <= 0) {
-      throw new Error('Transit time must be at least 1 day');
+    input: SubmitQuoteInput,
+    now: Date = new Date()
+  ): {
+    quote: RankedQuote;
+    extensionResult: ExtensionEvaluationResult;
+    rfq: RFQ;
+  } {
+    const parsed = SubmitQuoteSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new Error(formatZodError(parsed.error));
     }
 
-    const now = new Date();
+    const validInput = parsed.data;
+    const totalAmount = Number(
+      (
+        validInput.freightCharges +
+        validInput.originCharges +
+        validInput.destinationCharges
+      ).toFixed(2)
+    );
+
     const submissionTimestamp = now.toISOString();
 
     let resultQuote: RankedQuote;
@@ -233,11 +256,15 @@ export class RFQService {
       const submissionMs = now.getTime();
       const startMs = new Date(rfq.bidStartTime).getTime();
       const closeMs = new Date(rfq.currentBidCloseTime).getTime();
+      const forcedCloseMs = new Date(rfq.forcedBidCloseTime).getTime();
 
       if (submissionMs < startMs) {
         throw new Error('Bidding has not yet opened for this RFQ');
       }
-      if (submissionMs > closeMs) {
+      if (submissionMs >= forcedCloseMs) {
+        throw new Error('Auction has reached Forced Bid Close Time; no bids accepted');
+      }
+      if (submissionMs >= closeMs) {
         throw new Error('Auction bidding time has already closed');
       }
 
@@ -247,21 +274,26 @@ export class RFQService {
       const newQuote: Quote = {
         id: quoteId,
         rfqId,
-        carrierName: input.carrierName.trim(),
-        freightCharges: input.freightCharges,
-        originCharges: input.originCharges,
-        destinationCharges: input.destinationCharges,
+        carrierName: validInput.carrierName,
+        freightCharges: validInput.freightCharges,
+        originCharges: validInput.originCharges,
+        destinationCharges: validInput.destinationCharges,
         totalAmount,
-        transitTimeDays: input.transitTimeDays,
-        validityOfQuote: input.validityOfQuote,
-        rankAtSubmission: 'L1', // placeholder, computed below
+        transitTimeDays: validInput.transitTimeDays,
+        validityOfQuote: validInput.validityOfQuote,
+        rankAtSubmission: 'L1',
         submittedAt: submissionTimestamp,
       };
 
-      // Determine rank at submission
+      // Determine supplier-level rank at submission
       const allQuotesWithNew = [...existingQuotes, newQuote];
-      const rankedAll = AuctionEngine.rankQuotes(allQuotesWithNew);
-      const assignedRank = rankedAll.find((q) => q.id === quoteId)?.currentRank || 'L1';
+      const newLeaderboard = AuctionEngine.getSupplierLeaderboard(allQuotesWithNew);
+      const assignedRank =
+        newLeaderboard.find(
+          (e) =>
+            e.carrierName.trim().toLowerCase() ===
+            newQuote.carrierName.trim().toLowerCase()
+        )?.rank || 'L1';
       newQuote.rankAtSubmission = assignedRank;
 
       // Evaluate British Auction extension
@@ -323,13 +355,13 @@ export class RFQService {
         bidLogId,
         rfqId,
         quoteId,
-        `Bid of $${totalAmount.toLocaleString()} submitted by '${newQuote.carrierName}' (${assignedRank})`,
+        `Bid of $${totalAmount.toLocaleString()} submitted by '${newQuote.carrierName}' (Supplier Rank: ${assignedRank})`,
         JSON.stringify({
           carrierName: newQuote.carrierName,
           totalAmount,
-          freight: input.freightCharges,
-          origin: input.originCharges,
-          destination: input.destinationCharges,
+          freight: validInput.freightCharges,
+          origin: validInput.originCharges,
+          destination: validInput.destinationCharges,
           rank: assignedRank,
         }),
         submissionTimestamp
@@ -341,12 +373,12 @@ export class RFQService {
         db.prepare(`
           INSERT INTO activity_logs (
             id, rfq_id, quote_id, event_type, old_close_time, new_close_time, reason, metadata, created_at
-          ) VALUES (?, ?, ?, 'TIME_EXTENSION', ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           extLogId,
           rfqId,
           quoteId,
-          extensionResult.isClampedToForcedClose ? 'FORCED_CLOSE' : 'TIME_EXTENSION',
+          'TIME_EXTENSION',
           extensionResult.oldCloseTime,
           extensionResult.newCloseTime,
           extensionResult.reason,
@@ -367,17 +399,21 @@ export class RFQService {
   }
 
   /**
-   * Helper to check and expire active auctions whose close time or forced close time has elapsed.
+   * Check and expire active/upcoming auctions using parameterized queries.
    */
   public static checkAndExpireAuctions(specificRfqId?: string): void {
     const now = new Date();
     const nowIso = now.toISOString();
 
-    const query = specificRfqId
-      ? `SELECT * FROM rfqs WHERE id = '${specificRfqId}' AND status IN ('UPCOMING', 'ACTIVE')`
-      : `SELECT * FROM rfqs WHERE status IN ('UPCOMING', 'ACTIVE')`;
-
-    const activeRows = db.prepare(query).all() as any[];
+    const activeRows = specificRfqId
+      ? (db
+          .prepare(
+            `SELECT * FROM rfqs WHERE id = ? AND status IN ('UPCOMING', 'ACTIVE')`
+          )
+          .all(specificRfqId) as any[])
+      : (db
+          .prepare(`SELECT * FROM rfqs WHERE status IN ('UPCOMING', 'ACTIVE')`)
+          .all() as any[]);
 
     for (const r of activeRows) {
       const rfq = this.mapRowToRFQ(r);
@@ -410,18 +446,143 @@ export class RFQService {
   }
 
   /**
-   * Quick simulator / demo helper to adjust close time so testers can test the trigger window in real-time.
+   * Demo helper to adjust close time while strictly enforcing Forced Bid Close ceiling
+   * and preventing modifications to closed auctions.
    */
-  public static setAuctionCloseTimeToMinutesFromNow(rfqId: string, minutesFromNow: number): RFQ {
-    const now = Date.now();
-    const newClose = new Date(now + minutesFromNow * 60 * 1000).toISOString();
+  public static setAuctionCloseTimeToMinutesFromNow(
+    rfqId: string,
+    minutesFromNow: number
+  ): RFQ {
+    const parsed = SimulateTimerSchema.safeParse({ minutesFromNow });
+    if (!parsed.success) {
+      throw new Error(formatZodError(parsed.error));
+    }
+
+    const { rfq } = this.getRFQById(rfqId);
+
+    if (rfq.status === 'CLOSED' || rfq.status === 'FORCE_CLOSED') {
+      throw new Error(`Cannot modify timer: RFQ is already ${rfq.status}`);
+    }
+
+    const nowMs = Date.now();
+    const forcedCloseMs = new Date(rfq.forcedBidCloseTime).getTime();
+
+    if (nowMs >= forcedCloseMs) {
+      throw new Error('Cannot modify timer: Forced Bid Close Time has already passed');
+    }
+
+    const candidateCloseMs = nowMs + parsed.data.minutesFromNow * 60 * 1000;
+    const cappedCloseMs = Math.min(candidateCloseMs, forcedCloseMs);
+    const newCloseIso = new Date(cappedCloseMs).toISOString();
+
     db.prepare(`
       UPDATE rfqs 
       SET current_bid_close_time = ?, updated_at = ?
       WHERE id = ?
-    `).run(newClose, new Date().toISOString(), rfqId);
+    `).run(newCloseIso, new Date(nowMs).toISOString(), rfqId);
 
     return this.getRFQById(rfqId).rfq;
+  }
+
+  /**
+   * Idempotently seed demo RFQs without reference_id collisions on repeated calls.
+   */
+  public static seedDemoData(): RFQ[] {
+    const now = Date.now();
+    const uniqueRef = (base: string): string => {
+      const existing = db
+        .prepare(`SELECT 1 FROM rfqs WHERE reference_id = ?`)
+        .get(base);
+      if (!existing) return base;
+      const suffix = `${Date.now().toString(36).toUpperCase().slice(-4)}${Math.random()
+        .toString(36)
+        .slice(2, 5)
+        .toUpperCase()}`;
+      return `${base}-${suffix}`;
+    };
+
+    const rfq1 = this.createRFQ({
+      referenceId: uniqueRef('RFQ-ROTTERDAM-2026'),
+      name: 'Ocean Freight: JNPT Mumbai to Port of Rotterdam (40ft FCL)',
+      pickupServiceDate: new Date(now + 7 * 86400000).toISOString(),
+      bidStartTime: new Date(now - 30 * 60000).toISOString(),
+      bidCloseTime: new Date(now + 8 * 60000).toISOString(),
+      forcedBidCloseTime: new Date(now + 25 * 60000).toISOString(),
+      isBritishAuction: true,
+      config: {
+        triggerWindowMinutes: 10,
+        extensionDurationMinutes: 5,
+        triggerType: 'L1_RANK_CHANGE',
+      },
+    });
+
+    this.submitQuote(rfq1.id, {
+      carrierName: 'Maersk Logistics',
+      freightCharges: 1400,
+      originCharges: 250,
+      destinationCharges: 200,
+      transitTimeDays: 22,
+      validityOfQuote: '2026-12-31',
+    });
+
+    this.submitQuote(rfq1.id, {
+      carrierName: 'Hapag-Lloyd Ocean',
+      freightCharges: 1300,
+      originCharges: 250,
+      destinationCharges: 180,
+      transitTimeDays: 24,
+      validityOfQuote: '2026-12-31',
+    });
+
+    const rfq2 = this.createRFQ({
+      referenceId: uniqueRef('RFQ-SINGAPORE-2026'),
+      name: 'Air Cargo Express: Frankfurt (FRA) to Singapore (SIN) - 500kg Pharma',
+      pickupServiceDate: new Date(now + 3 * 86400000).toISOString(),
+      bidStartTime: new Date(now - 15 * 60000).toISOString(),
+      bidCloseTime: new Date(now + 15 * 60000).toISOString(),
+      forcedBidCloseTime: new Date(now + 45 * 60000).toISOString(),
+      isBritishAuction: true,
+      config: {
+        triggerWindowMinutes: 10,
+        extensionDurationMinutes: 5,
+        triggerType: 'ANY_RANK_CHANGE',
+      },
+    });
+
+    this.submitQuote(rfq2.id, {
+      carrierName: 'Lufthansa Cargo',
+      freightCharges: 2800,
+      originCharges: 350,
+      destinationCharges: 300,
+      transitTimeDays: 3,
+      validityOfQuote: '2026-12-25',
+    });
+
+    const rfq3 = this.createRFQ({
+      referenceId: uniqueRef('RFQ-CHICAGO-2026'),
+      name: 'Domestic FTL Truckload: Los Angeles, CA to Chicago, IL (Dry Van)',
+      pickupServiceDate: new Date(now + 2 * 86400000).toISOString(),
+      bidStartTime: new Date(now - 10 * 60000).toISOString(),
+      bidCloseTime: new Date(now + 4 * 60000).toISOString(),
+      forcedBidCloseTime: new Date(now + 12 * 60000).toISOString(),
+      isBritishAuction: true,
+      config: {
+        triggerWindowMinutes: 5,
+        extensionDurationMinutes: 3,
+        triggerType: 'BID_RECEIVED',
+      },
+    });
+
+    this.submitQuote(rfq3.id, {
+      carrierName: 'Knight-Swift Transport',
+      freightCharges: 3100,
+      originCharges: 150,
+      destinationCharges: 150,
+      transitTimeDays: 4,
+      validityOfQuote: '2026-12-20',
+    });
+
+    return [rfq1, rfq2, rfq3];
   }
 
   private static mapRowToRFQ(row: any): RFQ {

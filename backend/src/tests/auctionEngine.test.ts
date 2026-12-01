@@ -37,7 +37,7 @@ function createMockConfig(overrides: Partial<BritishAuctionConfig> = {}): Britis
 
 function createMockQuote(carrier: string, total: number, timeStr: string): Quote {
   return {
-    id: `q-${carrier}-${total}`,
+    id: `q-${carrier}-${total}-${timeStr}`,
     rfqId: 'rfq-1',
     carrierName: carrier,
     freightCharges: total * 0.7,
@@ -51,7 +51,7 @@ function createMockQuote(carrier: string, total: number, timeStr: string): Quote
   };
 }
 
-test('British Auction: Outside trigger window should NOT extend auction', () => {
+test('Bid outside trigger window should NOT extend auction', () => {
   const rfq = createMockRFQ();
   const config = createMockConfig({ triggerWindowMinutes: 10, extensionDurationMinutes: 5 });
   // Bid at 12:40 (20 minutes before 13:00 close; window starts at 12:50)
@@ -63,6 +63,21 @@ test('British Auction: Outside trigger window should NOT extend auction', () => 
   assert.match(result.reason, /outside the trigger window/i);
 });
 
+test('Bid exactly at trigger window start SHOULD extend if trigger qualifies', () => {
+  const rfq = createMockRFQ();
+  const config = createMockConfig({
+    triggerType: 'BID_RECEIVED',
+    triggerWindowMinutes: 10,
+    extensionDurationMinutes: 5,
+  });
+  // Close is 13:00, X = 10 mins -> window starts at exact 12:50:00.000Z
+  const quote = createMockQuote('Carrier A', 1000, '2026-12-01T12:50:00.000Z');
+
+  const result = AuctionEngine.evaluateExtension(rfq, config, [], quote);
+  assert.equal(result.shouldExtend, true);
+  assert.equal(result.newCloseTime, '2026-12-01T13:05:00.000Z');
+});
+
 test('Mode A (BID_RECEIVED): Any bid within trigger window extends auction', () => {
   const rfq = createMockRFQ();
   const config = createMockConfig({
@@ -70,17 +85,15 @@ test('Mode A (BID_RECEIVED): Any bid within trigger window extends auction', () 
     triggerWindowMinutes: 10,
     extensionDurationMinutes: 5,
   });
-  // Bid at 12:55 (5 mins before 13:00 close)
   const quote = createMockQuote('Carrier B', 1200, '2026-12-01T12:55:00.000Z');
 
   const result = AuctionEngine.evaluateExtension(rfq, config, [], quote);
   assert.equal(result.shouldExtend, true);
-  // Expected new close: 13:00 + 5 mins = 13:05
   assert.equal(result.newCloseTime, '2026-12-01T13:05:00.000Z');
   assert.equal(result.isClampedToForcedClose, false);
 });
 
-test('Mode B (ANY_RANK_CHANGE): New bid beating existing rank extends, but bottom bid does not', () => {
+test('Mode B (ANY_RANK_CHANGE): L3 becoming L2 triggers extension, bottom bid or rank-preserving price drop does not', () => {
   const rfq = createMockRFQ();
   const config = createMockConfig({
     triggerType: 'ANY_RANK_CHANGE',
@@ -89,24 +102,29 @@ test('Mode B (ANY_RANK_CHANGE): New bid beating existing rank extends, but botto
   });
 
   const existingQuotes = [
-    createMockQuote('Carrier A', 1000, '2026-12-01T12:30:00.000Z'),
-    createMockQuote('Carrier B', 1200, '2026-12-01T12:35:00.000Z'),
+    createMockQuote('Supplier A', 1000, '2026-12-01T12:30:00.000Z'), // L1
+    createMockQuote('Supplier B', 1100, '2026-12-01T12:35:00.000Z'), // L2
+    createMockQuote('Supplier C', 1300, '2026-12-01T12:40:00.000Z'), // L3
   ];
 
-  // 1. Bid placed at 12:56 with price $1100 (beats Carrier B for L2 -> Rank Change!)
-  const midQuote = createMockQuote('Carrier C', 1100, '2026-12-01T12:56:00.000Z');
-  const resultRankChange = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, midQuote);
-  assert.equal(resultRankChange.shouldExtend, true);
-  assert.equal(resultRankChange.newCloseTime, '2026-12-01T13:05:00.000Z');
+  // 1. L3 (Supplier C) bids $1050 -> becomes L2 (displaces B to L3) -> Mode B SHOULD extend!
+  const l3ToL2Quote = createMockQuote('Supplier C', 1050, '2026-12-01T12:55:00.000Z');
+  const resL3ToL2 = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, l3ToL2Quote);
+  assert.equal(resL3ToL2.shouldExtend, true);
+  assert.equal(resL3ToL2.newCloseTime, '2026-12-01T13:05:00.000Z');
 
-  // 2. Bid placed at 12:57 with price $1500 (worse than all -> No rank change)
-  const bottomQuote = createMockQuote('Carrier D', 1500, '2026-12-01T12:57:00.000Z');
-  const resultNoChange = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, bottomQuote);
-  assert.equal(resultNoChange.shouldExtend, false);
-  assert.match(resultNoChange.reason, /without altering existing supplier ranks/i);
+  // 2. Supplier B (L2 at $1100) improves price to $1050 while A is $1000 -> remains L2 -> NO Mode B extension!
+  const sameRankQuote = createMockQuote('Supplier B', 1050, '2026-12-01T12:56:00.000Z');
+  const resSameRank = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, sameRankQuote);
+  assert.equal(resSameRank.shouldExtend, false);
+
+  // 3. New Supplier D bids $1500 (bottom L4) -> NO Mode B extension!
+  const bottomQuote = createMockQuote('Supplier D', 1500, '2026-12-01T12:57:00.000Z');
+  const resBottom = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, bottomQuote);
+  assert.equal(resBottom.shouldExtend, false);
 });
 
-test('Mode C (L1_RANK_CHANGE): Only new lowest price triggers extension', () => {
+test('Mode C (L1_RANK_CHANGE): Existing L1 supplier reducing price must NOT extend; new L1 supplier MUST extend', () => {
   const rfq = createMockRFQ();
   const config = createMockConfig({
     triggerType: 'L1_RANK_CHANGE',
@@ -115,26 +133,50 @@ test('Mode C (L1_RANK_CHANGE): Only new lowest price triggers extension', () => 
   });
 
   const existingQuotes = [
-    createMockQuote('Carrier A', 1000, '2026-12-01T12:30:00.000Z'), // Current L1 = $1000
-    createMockQuote('Carrier B', 1200, '2026-12-01T12:35:00.000Z'),
+    createMockQuote('Supplier A', 1000, '2026-12-01T12:30:00.000Z'), // L1 = Supplier A ($1000)
+    createMockQuote('Supplier B', 1100, '2026-12-01T12:35:00.000Z'), // L2 = Supplier B ($1100)
+    createMockQuote('Supplier C', 1300, '2026-12-01T12:40:00.000Z'), // L3 = Supplier C ($1300)
   ];
 
-  // Bid at 12:55 with price $1050 (beats B for L2, but does NOT beat L1)
-  const nonL1Quote = createMockQuote('Carrier C', 1050, '2026-12-01T12:55:00.000Z');
-  const resultNonL1 = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, nonL1Quote);
-  assert.equal(resultNonL1.shouldExtend, false);
-  assert.match(resultNonL1.reason, /did not beat current lowest bid L1/i);
+  // 1. Existing L1 (Supplier A) reduces their own price to $900 -> L1 supplier identity did NOT change -> NO extension!
+  const selfImproveQuote = createMockQuote('Supplier A', 900, '2026-12-01T12:54:00.000Z');
+  const resSelfImprove = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, selfImproveQuote);
+  assert.equal(resSelfImprove.shouldExtend, false);
+  assert.match(resSelfImprove.reason, /identity did not change/i);
 
-  // Bid at 12:58 with price $950 (beats L1 $1000 -> L1 changed!)
-  const l1Quote = createMockQuote('Carrier D', 950, '2026-12-01T12:58:00.000Z');
-  const resultL1 = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, l1Quote);
-  assert.equal(resultL1.shouldExtend, true);
-  assert.equal(resultL1.newCloseTime, '2026-12-01T13:05:00.000Z');
+  // 2. L3 (Supplier C) bids $1050 (becomes L2, still behind L1 Supplier A $1000) -> NO Mode C extension!
+  const l3ToL2Quote = createMockQuote('Supplier C', 1050, '2026-12-01T12:55:00.000Z');
+  const resL3ToL2 = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, l3ToL2Quote);
+  assert.equal(resL3ToL2.shouldExtend, false);
+
+  // 3. Supplier B bids $950 (beats Supplier A $1000 -> new L1 supplier!) -> SHOULD extend!
+  const newL1Quote = createMockQuote('Supplier B', 950, '2026-12-01T12:58:00.000Z');
+  const resNewL1 = AuctionEngine.evaluateExtension(rfq, config, existingQuotes, newL1Quote);
+  assert.equal(resNewL1.shouldExtend, true);
+  assert.equal(resNewL1.newCloseTime, '2026-12-01T13:05:00.000Z');
 });
 
-test('Validation & Forced Close: Extension must NEVER exceed Forced Bid Close Time', () => {
-  // Current close: 13:12. Forced close: 13:15. Extension duration: 5 minutes.
-  // 13:12 + 5 mins = 13:17, which exceeds 13:15! It must clamp to 13:15!
+test('Same supplier submitting multiple quotes yields ONE supplier rank on leaderboard', () => {
+  const quotes = [
+    createMockQuote('Supplier A', 1000, '2026-12-01T12:10:00.000Z'),
+    createMockQuote('Supplier A', 900, '2026-12-01T12:20:00.000Z'),
+    createMockQuote('Supplier B', 1100, '2026-12-01T12:25:00.000Z'),
+  ];
+
+  const leaderboard = AuctionEngine.getSupplierLeaderboard(quotes);
+  assert.equal(leaderboard.length, 2);
+  assert.equal(leaderboard[0].carrierName, 'Supplier A');
+  assert.equal(leaderboard[0].rank, 'L1');
+  assert.equal(leaderboard[0].lowestQuote.totalAmount, 900);
+  assert.equal(leaderboard[0].totalBidsBySupplier, 2);
+
+  assert.equal(leaderboard[1].carrierName, 'Supplier B');
+  assert.equal(leaderboard[1].rank, 'L2');
+  assert.equal(leaderboard[1].lowestQuote.totalAmount, 1100);
+  assert.equal(leaderboard[1].totalBidsBySupplier, 1);
+});
+
+test('Extension crossing Forced Bid Close Time must be strictly capped at Forced Close', () => {
   const rfq = createMockRFQ({
     currentBidCloseTime: '2026-12-01T13:12:00.000Z',
     forcedBidCloseTime: '2026-12-01T13:15:00.000Z',
@@ -145,7 +187,6 @@ test('Validation & Forced Close: Extension must NEVER exceed Forced Bid Close Ti
     extensionDurationMinutes: 5,
   });
 
-  // Bid placed at 13:10 (inside 13:02-13:12 trigger window)
   const quote = createMockQuote('Carrier X', 800, '2026-12-01T13:10:00.000Z');
   const result = AuctionEngine.evaluateExtension(rfq, config, [], quote);
 
@@ -153,6 +194,18 @@ test('Validation & Forced Close: Extension must NEVER exceed Forced Bid Close Ti
   assert.equal(result.isClampedToForcedClose, true);
   assert.equal(result.newCloseTime, '2026-12-01T13:15:00.000Z');
   assert.match(result.reason, /clamped to Forced Bid Close Time ceiling/i);
+});
+
+test('Bid at exact Forced Bid Close Time does not extend', () => {
+  const rfq = createMockRFQ({
+    currentBidCloseTime: '2026-12-01T13:15:00.000Z',
+    forcedBidCloseTime: '2026-12-01T13:15:00.000Z',
+  });
+  const config = createMockConfig();
+  const quote = createMockQuote('Carrier X', 700, '2026-12-01T13:15:00.000Z');
+
+  const result = AuctionEngine.evaluateExtension(rfq, config, [], quote);
+  assert.equal(result.shouldExtend, false);
 });
 
 test('Auction Status Lifecycle Transitions', () => {

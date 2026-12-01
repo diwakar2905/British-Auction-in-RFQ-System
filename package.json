@@ -10,6 +10,5 @@
     "dev:frontend": "npm --prefix frontend run dev"
   },
   "keywords": ["rfq", "british-auction", "reverse-auction", "logistics", "procurement"],
-  "author": "Antigravity Engineering",
   "license": "MIT"
 }
